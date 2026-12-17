@@ -2,7 +2,7 @@
 
 有本機資料庫（data/ch）就自己查；沒有（桌機版）就向公開站要資料，AI 用這台電腦上使用者自己的 Claude Code 或 Codex。
 """
-import argparse, gzip, json, mimetypes, os, re, threading, time, webbrowser
+import argparse, functools, gzip, json, mimetypes, os, re, threading, time, webbrowser
 from datetime import date
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -21,6 +21,8 @@ class Store:
     def __init__(self, path):
         from chdb import session
         self.sess, self.lock = session.Session(str(path)), threading.Lock()
+        # 查詢都很小；Cloud Run 上 chDB 讀不到容器的 CPU 上限，會開一堆執行緒互搶
+        self.sess.query('SET max_threads = 2')
         self.graph = gzip.compress(json.dumps(self.load_graph(), ensure_ascii=False, separators=(',', ':')).encode())
 
     def rows(self, sql, **params):
@@ -49,33 +51,34 @@ class Store:
     WINDOWS = (5, 20, 60)  # 一週、一個月、三個月（交易日）
 
     def reaction(self, start, ids):
-        """以事件前最後一個收盤為基準，算每檔相對等權大盤的累積超額報酬，以及事件後的月營收年增率。"""
+        """以事件前最後一個收盤為基準，算每檔相對等權大盤的累積超額報酬，以及事件後的月營收年增率。全部在 ClickHouse 裡算。"""
         ids = [i for i in ids if re.fullmatch(r'[0-9A-Z]{4,6}', i)][:800]
         base = self.rows("SELECT toString(max(date)) FROM wr.prices WHERE stock_id = 'EQW' AND date < {s:Date}", s=start)[0][0]
-        rows = self.rows("""
-            WITH b AS (SELECT stock_id, argMax(close, date) AS c0 FROM wr.prices
-                       WHERE stock_id IN {ids:Array(String)} AND date <= {b:Date} AND date > {b:Date} - 30 GROUP BY stock_id)
-            SELECT p.stock_id, groupArray(toString(p.date)), groupArray(round(p.close / b.c0 - 1, 4))
-            FROM (SELECT * FROM wr.prices WHERE stock_id IN {ids:Array(String)} AND date > {b:Date} AND date <= {b:Date} + 400 ORDER BY date) AS p
-            JOIN b USING stock_id GROUP BY p.stock_id""", ids=ids + ['TAIEX', 'EQW'], b=base)
-        series = {sid: (dates, rets) for sid, dates, rets in rows}
-        if 'EQW' not in series:
+        window = 'date > {b:Date} AND date <= {b:Date} + 400'
+        c0 = 'SELECT stock_id, argMax(close, date) AS c0 FROM wr.prices WHERE stock_id IN {ids:Array(String)} AND date <= {b:Date} AND date > {b:Date} - 30 GROUP BY stock_id'
+        market = {sid: (dates, rets) for sid, dates, rets in self.rows(f"""
+            SELECT stock_id, groupArray(toString(date)), groupArray(round(close / c0 - 1, 4))
+            FROM (SELECT * FROM wr.prices JOIN ({c0}) AS b USING stock_id WHERE stock_id IN {{ids:Array(String)}} AND {window} ORDER BY date)
+            GROUP BY stock_id""", ids=['EQW', 'TAIEX'], b=base)}
+        if 'EQW' not in market:
             return {'base': base, 'stocks': {}}
-        mdates, mrets = series.pop('EQW')
-        tdates, trets = series.pop('TAIEX', ([], []))
-        market = dict(zip(mdates, mrets))
-        at = lambda xs, n: xs[n - 1] if len(xs) >= n else None
+        rows = self.rows(f"""
+            WITH m AS (SELECT date, close / (SELECT argMax(close, date) FROM wr.prices WHERE stock_id = 'EQW' AND date <= {{b:Date}}) AS mk
+                       FROM wr.prices WHERE stock_id = 'EQW' AND {window})
+            SELECT stock_id, if(length(ex) >= 5, ex[5], NULL), if(length(ex) >= 20, ex[20], NULL), if(length(ex) >= 60, ex[60], NULL), ex[-1],
+                   arrayFilter((x, i) -> (i - 1) % greatest(1, intDiv(length(ex), 40)) = 0, ex, arrayEnumerate(ex))
+            FROM (SELECT stock_id, arrayMap(t -> round(t.2, 4), arraySort(groupArray((date, close / c0 / mk - 1)))) AS ex
+                  FROM wr.prices JOIN ({c0}) AS b USING stock_id JOIN m USING date
+                  WHERE stock_id IN {{ids:Array(String)}} AND {window} GROUP BY stock_id)""", ids=ids, b=base)
         revenue = {sid: list(zip(d, y)) for sid, d, y in self.rows("""
             SELECT stock_id, groupArray(toString(date - toIntervalMonth(1))), groupArray(round(yoy, 1))
             FROM (SELECT * FROM wr.revenue WHERE stock_id IN {ids:Array(String)} ORDER BY date)
             WHERE toStartOfMonth(date - toIntervalMonth(1)) >= toStartOfMonth({s:Date} + 7)  -- 事件後第一個完整受影響的月份起
             GROUP BY stock_id""", ids=ids, s=start)}
-        stocks = {}
-        for sid, (dates, rets) in series.items():
-            excess = [round((1 + r) / (1 + market[d]) - 1, 4) for d, r in zip(dates, rets) if d in market]
-            if excess:
-                stocks[sid] = {'at': {n: at(excess, n) for n in self.WINDOWS}, 'now': excess[-1],
-                               'spark': excess[::max(1, len(excess) // 40)], 'revenue': [[d[:7], y] for d, y in revenue.get(sid, [])][:6]}
+        stocks = {sid: {'at': dict(zip(self.WINDOWS, (w5, w20, w60))), 'now': now, 'spark': spark,
+                        'revenue': [[d[:7], y] for d, y in revenue.get(sid, [])][:6]} for sid, w5, w20, w60, now, spark in rows}
+        (mdates, mrets), (_, trets) = market['EQW'], market.get('TAIEX', ([], []))
+        at = lambda xs, n: xs[n - 1] if len(xs) >= n else None
         return {'base': base, 'end': mdates[-1], 'stocks': stocks,
                 'windows': {n: {'end': at(mdates, n), 'market': at(mrets, n), 'taiex': at(trets, n)} for n in self.WINDOWS}}
 
@@ -108,6 +111,20 @@ AI_SYSTEM = """你是供應鏈分析師。使用者描述一個事件，請從�
 
 
 def handler(store, cfg):
+    static = {}
+    encode = lambda obj: gzip.compress(json.dumps(obj, ensure_ascii=False, separators=(',', ':')).encode())
+
+    # 資料到下次部署才會變：同一個查詢算一次就留著，ms 記的是第一次真正查 ClickHouse 的時間
+    @functools.lru_cache(maxsize=512)
+    def reaction(start, ids):
+        t = time.perf_counter()
+        out = store.reaction(start, list(ids))
+        return encode(out | {'ms': round((time.perf_counter() - t) * 1000, 1)})
+
+    @functools.lru_cache(maxsize=4096)
+    def evidence(eid):
+        return encode(store.evidence(eid))
+
     class H(BaseHTTPRequestHandler):
         def log_message(self, *a):
             pass
@@ -131,21 +148,24 @@ def handler(store, cfg):
         def do_GET(self):
             url = urlparse(self.path)
             q = {k: v[0] for k, v in parse_qs(url.query).items()}
-            t = time.perf_counter()
             if url.path == '/api/config':
                 return self.json(cfg)
             if store and url.path == '/api/graph':
                 return self.send(store.graph, zipped=True, cache='public, max-age=300')
             if store and url.path == '/api/reaction':
-                out = store.reaction(q['start'], q.get('ids', '').split(','))
-                return self.json(out | {'ms': round((time.perf_counter() - t) * 1000, 1)})
+                return self.send(reaction(q['start'], tuple(q.get('ids', '').split(','))), zipped=True)
             if store and url.path == '/api/evidence':
-                return self.json(store.evidence(int(q['id'])))
+                return self.send(evidence(int(q['id'])), zipped=True)
             path = WEB / (url.path.lstrip('/') or 'index.html')
             if url.path.startswith('/api/') or not path.resolve().is_relative_to(WEB.resolve()) or not path.is_file():
                 return self.send(b'{}', status=404)
+            if path not in static:  # 讀一次、壓一次
+                body = path.read_bytes()
+                static[path] = (body, gzip.compress(body), mimetypes.guess_type(path.name)[0] or 'application/octet-stream')
+            body, zipped, ctype = static[path]
             cache = 'public, max-age=86400' if '/vendor/' in url.path or '/fonts/' in url.path else 'no-cache'
-            self.send(path.read_bytes(), mimetypes.guess_type(path.name)[0] or 'application/octet-stream', cache=cache)
+            gz = 'gzip' in self.headers.get('Accept-Encoding', '')
+            self.send(zipped if gz else body, ctype, cache=cache, zipped=gz)
 
         def do_POST(self):
             if self.path != '/api/ai' or not cfg['ai']:
